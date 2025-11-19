@@ -48,242 +48,252 @@ export class CsvUploadService {
   }
 
   private parseCsvContent(content: string): CsvData {
-    // normalize newlines and remove weird replacement chars
+    // Normalize: normaliza quebras de linha e remove caracteres bizarros
     let raw = content.replace(/\r/g, "");
-    raw = raw.replace(/\uFFFD/g, " ").replace(/�/g, " ");
+    raw = raw.replace(/\uFFFD/g, " ").replace(/\xA0/g, " ");
 
     const originalLines = raw.split('\n');
+    const delimiter = ';';
 
-    // helper: split CSV line respecting quotes and chosen delimiter
-    // preserves empty cells ("") and avoids aggressive trimming of quoted content
-    const splitCSV = (line: string, delimiter: string) => {
+    // Função que divide uma linha CSV respeitando aspas
+    const splitCSV = (line: string): string[] => {
       const cols: string[] = [];
       let cur = '';
       let inQuotes = false;
-      let isQuoted = false;
       for (let i = 0; i < line.length; i++) {
         const ch = line[i];
         if (ch === '"') {
+          // olhar para aspas escapadas "" -> trata como caractere
           if (inQuotes && line[i + 1] === '"') {
             cur += '"';
             i++;
             continue;
           }
           inQuotes = !inQuotes;
-          isQuoted = true;
           cur += ch;
           continue;
         }
         if (ch === delimiter && !inQuotes) {
-          // trim only if not quoted; preserve exact content of quoted cells
-          const cellValue = isQuoted ? cur : cur.trim();
-          cols.push(cellValue);
+          cols.push(cur.trim());
           cur = '';
-          isQuoted = false;
           continue;
         }
         cur += ch;
       }
-      const cellValue = isQuoted ? cur : cur.trim();
-      cols.push(cellValue);
+      cols.push(cur.trim());
       return cols;
     };
 
-    // use semicolon as delimiter to match comportamento do reconstruir.js
-    const delimiter = ';';
-
-    // heurística: detectar primeira linha de dado (linha de registro) similar ao reconstruir.js
-    const isLikelyRecordLine = (line: string) => {
+    // Heurística: identificar linhas de "registro" que iniciam com um ID numérico
+    const isLikelyRecordLineRaw = (line: string): boolean => {
       if (!line || !line.trim()) return false;
       const l = line.trimLeft();
-      if (/^\d+\s*(;|,|\")/.test(l)) return true;
-      const toks = splitCSV(line, delimiter);
-      // check first non-empty token
-      for (const tok of toks) {
-        const clean = tok === '""' ? '' : tok.replace(/"/g, '').trim();
-        if (clean) {
-          if (/^\d+$/.test(clean)) return true;
-          break; // stop after first non-empty token
-        }
-      }
+      if (/^\d+\s*(;|")/.test(l)) return true;
+      const tok = splitCSV(line)[0];
+      if (/^\d+$/.test(tok)) return true;
       return false;
     };
 
+    // Encontra o índice da primeira linha de registro
     let firstRecordLineIdx = -1;
     for (let i = 0; i < originalLines.length; i++) {
-      if (isLikelyRecordLine(originalLines[i])) {
+      if (isLikelyRecordLineRaw(originalLines[i])) {
         firstRecordLineIdx = i;
         break;
       }
     }
 
+    // Se não encontrou, fallback: tenta detectar pelo maior número de tokens em linhas
     if (firstRecordLineIdx === -1) {
-      // fallback: line with most tokens
       let maxTokens = 0, maxIdx = -1;
       for (let i = 0; i < originalLines.length; i++) {
-        const t = splitCSV(originalLines[i], delimiter).length;
-        if (t > maxTokens) { maxTokens = t; maxIdx = i; }
+        const t = splitCSV(originalLines[i]).length;
+        if (t > maxTokens) {
+          maxTokens = t; 
+          maxIdx = i;
+        }
       }
       firstRecordLineIdx = maxIdx === -1 ? 0 : maxIdx;
     }
 
-    // header lines are lines before the first record line
+    // Cabeçalho: todas as linhas anteriores a firstRecordLineIdx
     const headerLines: string[] = [];
     for (let i = 0; i < firstRecordLineIdx; i++) {
-      if (originalLines[i].trim() === '') continue;
+      if (originalLines[i].trim() === "") continue;
       headerLines.push(originalLines[i].trim());
     }
 
+    // Bloco de dados: a partir de firstRecordLineIdx até o fim
     const dataRawLines = originalLines.slice(firstRecordLineIdx);
 
-    // Find the line that looks like a header (has multiple columns with names, not a data line)
-    // This line should have most columns separated by delimiter
-    let headerLineWithMostCols = '';
-    let maxHeaderCols = 0;
-    for (let i = 0; i < firstRecordLineIdx; i++) {
-      if (originalLines[i].indexOf(delimiter) >= 0) {
-        const cols = splitCSV(originalLines[i], delimiter);
-        if (cols.length > maxHeaderCols) {
-          maxHeaderCols = cols.length;
-          headerLineWithMostCols = originalLines[i];
-        }
-      }
-    }
-    // If no header line found with delimiter, check in headerLines
-    if (!headerLineWithMostCols) {
-      for (const hl of headerLines) {
-        if (hl.indexOf(delimiter) >= 0) {
-          const cols = splitCSV(hl, delimiter);
-          if (cols.length > maxHeaderCols) {
-            maxHeaderCols = cols.length;
-            headerLineWithMostCols = hl;
-          }
-        }
-      }
-    }
-
-    const correctModalCols = maxHeaderCols > 0 ? maxHeaderCols : 0;
-
-    // Transform each data line into tokens (each complete line is ONE row, split by delimiter)
-    const rowsTokens: string[][] = [];
+    // **IMPORTANTE: Reconstruir registros quando linhas foram quebradas**
+    // Cada token é processado individualmente; registros são agrupados por ID numérico
+    let tokens: string[] = [];
     for (let ln of dataRawLines) {
       if (!ln || !ln.trim()) continue;
-      const t = splitCSV(ln, delimiter);
-      if (t.length === 1 && t[0] === '') continue;
-      rowsTokens.push(t);
+      const t = splitCSV(ln);
+      if (t.length === 1 && t[0] === "") continue;
+      tokens.push(...t);
     }
 
-    // Determine modalCols: prefer the count from header line, or detect from data
-    let modalCols = correctModalCols > 0 ? correctModalCols : 0;
-    if (modalCols === 0) {
-      const colCounts: Record<number, number> = {};
-      for (let r of rowsTokens) {
-        const c = r.length;
-        colCounts[c] = (colCounts[c] || 0) + 1;
-        if (colCounts[c] > (colCounts[modalCols] || 0)) modalCols = c;
+    // Agrupar tokens em registros usando heurística de "ID numérico" como início
+    const rows: string[][] = [];
+    let curRow: string[] = [];
+    
+    const flushCurRowIfValid = () => {
+      if (curRow.length > 0) {
+        rows.push(curRow.slice());
+        curRow = [];
       }
-    }
-    if (modalCols === 0) modalCols = 1;
+    };
 
-    // normalize rows to modalCols (pad with empty strings)
-    const normalizedRows = rowsTokens.map(r => {
-      const copy = r.slice(0, modalCols);
-      while (copy.length < modalCols) copy.push('');
-      // remove surrounding quotes from each cell, but preserve "" (empty quoted cell)
-      return copy.map(cell => {
-        if (cell === '""') return '""'; // preserve empty quoted cells
-        return cell.replace(/^"(.*)"$/s, '$1');
-      });
-    });
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      // Trim aspas externas
+      const tclean = tok.replace(/^"(.*)"$/s, "$1").trim();
 
-    // build headers: use headerLineWithMostCols if found, otherwise fallback
-    let headers: string[] = [];
-    if (headerLineWithMostCols) {
-      headers = splitCSV(headerLineWithMostCols, delimiter).map(h => {
-        if (h === '""') return '""';
-        return h.replace(/^"(.*)"$/s, '$1');
-      });
-    } else if (headerLines.length > 0) {
-      // fallback: find header line whose token count equals modalCols, or the one with max tokens
-      let chosenHeaderLine = headerLines[0];
-      let bestMatchScore = -1;
-      for (const hl of headerLines) {
-        const toks = splitCSV(hl, delimiter);
-        const score = toks.length === modalCols ? 1000 : toks.length; // prefer exact matches
-        if (score > bestMatchScore) {
-          bestMatchScore = score;
-          chosenHeaderLine = hl;
+      // Se token parecer um ID numérico e curRow já tem dados, provavelmente este token inicia um novo registro
+      if (/^\d+$/.test(tclean)) {
+        if (curRow.length === 0) {
+          curRow.push(tok);
+          continue;
+        } else {
+          // Inicia novo registro: flush e comece com esse token
+          flushCurRowIfValid();
+          curRow.push(tok);
+          continue;
         }
       }
-      headers = splitCSV(chosenHeaderLine, delimiter).map(h => {
-        if (h === '""') return '""';
-        return h.replace(/^"(.*)"$/s, '$1');
-      });
+
+      // Caso contrário, adiciona ao registro atual
+      curRow.push(tok);
+    }
+
+    // Flush final
+    flushCurRowIfValid();
+
+    // Detectar número modal de colunas entre as linhas resultantes (para normalizar)
+    let modalCols = 0;
+    const colCounts: Record<number, number> = {};
+    for (let r of rows) {
+      const c = r.length;
+      colCounts[c] = (colCounts[c] || 0) + 1;
+      if (!colCounts[modalCols] || colCounts[c] > colCounts[modalCols]) {
+        modalCols = c;
+      }
     }
     
-    // normalize header length to modalCols
+    // Se modalCols for 0 (sem rows), tenta usar header tokens
+    if (modalCols === 0) {
+      if (headerLines.length > 0) {
+        const headerCols = splitCSV(headerLines[headerLines.length - 1]);
+        modalCols = headerCols.length > 0 ? headerCols.length : 1;
+      } else {
+        modalCols = 1;
+      }
+    }
+
+    // Normalizar: garantir que todas as linhas de dados tenham modalCols colunas
+    const normalizedRows = rows.map(r => {
+      const copy = r.slice(0, modalCols);
+      while (copy.length < modalCols) copy.push("");
+      return copy;
+    });
+
+    // Determinar headers: procurar pela linha que tem mais colunas ou contém separadores
+    let headers: string[] = [];
+    
+    if (headerLines.length > 0) {
+      // Procurar a melhor linha de header (a que tem mais separadores ou mais tokens)
+      let bestHeaderLine = '';
+      let maxHeaderTokens = 0;
+      
+      for (const hl of headerLines) {
+        const hTokens = splitCSV(hl);
+        // Prefere linhas com separadores e múltiplos tokens
+        if (hTokens.length > maxHeaderTokens && hTokens.length > 1) {
+          maxHeaderTokens = hTokens.length;
+          bestHeaderLine = hl;
+        } else if (hTokens.length > 1 && !bestHeaderLine) {
+          // Fallback: primeira linha com múltiplos tokens
+          bestHeaderLine = hl;
+        }
+      }
+      
+      // Se não encontrou linha com múltiplos tokens, use a última
+      if (!bestHeaderLine && headerLines.length > 0) {
+        bestHeaderLine = headerLines[headerLines.length - 1];
+      }
+      
+      if (bestHeaderLine) {
+        if (bestHeaderLine.indexOf(delimiter) >= 0) {
+          headers = splitCSV(bestHeaderLine)
+            .map(h => h.replace(/^"(.*)"$/s, "$1")) // Remove aspas
+            .filter(h => h.trim() !== ''); // Remove vazios
+        } else if (bestHeaderLine.trim() !== '') {
+          headers = [bestHeaderLine.trim()];
+        }
+      }
+    }
+
+    // Normalizar header length a modalCols
     if (headers.length < modalCols) {
       const missing = modalCols - headers.length;
-      for (let i = 0; i < missing; i++) headers.push(`col_${headers.length + 1}`);
+      for (let i = 0; i < missing; i++) {
+        headers.push(`col_${headers.length + 1}`);
+      }
     } else if (headers.length > modalCols) {
       headers = headers.slice(0, modalCols);
     }
-    
-    // If still no headers, generate generic ones
+
+    // Se ainda não houver headers, gera genéricos
     if (headers.length === 0) {
-      for (let i = 0; i < modalCols; i++) headers.push(`col_${i + 1}`);
-    }
-
-    // Build reconstructed rows that include headerLines (as rows) followed by normalized data rows
-    const reconstructedRowsArr: string[][] = [];
-
-    // Parse headerLines into token arrays and add to reconstructedRowsArr (preserve order)
-    for (const hl of headerLines) {
-      if (hl.indexOf(delimiter) >= 0) {
-        const toks = splitCSV(hl, delimiter).map(t => {
-          if (t === '""') return '""'; // preserve empty quoted cells
-          return t.replace(/^"(.*)"$/s, '$1');
-        });
-        // pad to modalCols
-        while (toks.length < modalCols) toks.push('');
-        if (toks.length > modalCols) toks.splice(modalCols);
-        reconstructedRowsArr.push(toks);
-      } else {
-        // single-line header without delimiter: put text in first column
-        const row = new Array(modalCols).fill('');
-        row[0] = hl;
-        reconstructedRowsArr.push(row);
+      for (let i = 0; i < modalCols; i++) {
+        headers.push(`col_${i + 1}`);
       }
     }
 
-    // append normalized data rows
-    for (const nr of normalizedRows) {
-      reconstructedRowsArr.push(nr);
-    }
-
-    // Set chosenHeaders based on what we found
-    let chosenHeaders = headers;
-    if ((!chosenHeaders || chosenHeaders.length === 0) && reconstructedRowsArr.length > 0) {
-      // generate generic as fallback
-      chosenHeaders = [];
-      for (let i = 0; i < modalCols; i++) chosenHeaders.push(`col_${i + 1}`);
-    }
-
-    // map reconstructedRowsArr to objects using chosenHeaders
-    const rows: Record<string, string>[] = reconstructedRowsArr.map(r => {
+    // Map normalizedRows para objetos usando headers
+    const mappedRows: Record<string, string>[] = normalizedRows.map(r => {
       const obj: Record<string, string> = {};
-      for (let i = 0; i < chosenHeaders.length; i++) {
-        obj[chosenHeaders[i]] = r[i] || '';
+      for (let i = 0; i < headers.length; i++) {
+        const cellValue = r[i] || '';
+        // Remove aspas externas se presentes
+        obj[headers[i]] = cellValue.replace(/^"(.*)"$/s, "$1");
       }
       return obj;
     });
 
-    return { headers: chosenHeaders, rows };
+    return { headers, rows: mappedRows };
   }
 
   clearData(): void {
     this.csvDataSubject.next(null);
     this.errorSubject.next(null);
+  }
+
+  updateHeaders(newHeaders: string[]): void {
+    const data = this.csvDataSubject.getValue();
+    if (!data) return;
+
+    // Criar novo objeto de dados com headers atualizados
+    const updatedData: CsvData = {
+      headers: newHeaders,
+      rows: data.rows.map(row => {
+        const newRow: Record<string, string> = {};
+        for (let i = 0; i < newHeaders.length; i++) {
+          const oldHeader = data.headers[i];
+          newRow[newHeaders[i]] = row[oldHeader] || '';
+        }
+        return newRow;
+      })
+    };
+
+    this.csvDataSubject.next(updatedData);
+  }
+
+  setCsvData(data: CsvData): void {
+    this.csvDataSubject.next(data);
   }
 
   exportToXlsx(fileName?: string): void {
